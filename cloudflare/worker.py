@@ -414,10 +414,7 @@ async def _student_callback(callback, db, settings, schedules, bot):
             offset = max(-8, min(8, int(data.split(":", 1)[1])))
             today = now_local(settings.timezone).date()
             monday = today - timedelta(days=today.weekday()) + timedelta(weeks=offset)
-            days = [
-                await schedules.day_schedule(user["class_name"], user["profile"], monday + timedelta(days=i))
-                for i in range(7)
-            ]
+            days = await schedules.week_schedule(user["class_name"], user["profile"], monday)
             await _edit(bot, callback, render_week(monday, _class_display(user), days), week_markup(monday, offset))
     elif data == "changes":
         if await db.publication_state() == PublicationState.WAITING:

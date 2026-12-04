@@ -3,12 +3,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from ..config import Settings
 from ..db import Database
-from ..domain import PublicationState
+from ..domain import EffectiveLesson, PublicationState
 from ..messaging import send_chunks
 from ..ui import fit_lines, lesson_line
 from ..utils import now_local
@@ -17,6 +17,11 @@ from .schedule import ScheduleService
 
 logger = logging.getLogger(__name__)
 DAY_OFF_NOTICE_HOUR = 19
+ACADEMIC_SETTINGS = {
+    "lesson": "notifications",
+    "morning": "morning_summary",
+    "change": "replacement_notifications",
+}
 
 if TYPE_CHECKING:
     from aiogram import Bot
@@ -88,22 +93,30 @@ class NotificationService:
                     await self._changes(u, info, now)
             except Exception:
                 logger.exception("Notification tick failed for user %s", u["user_id"])
-        await self.dispatch_outbox(bot, limit=min(user_limit or 20, 20))
+        await self.dispatch_outbox(bot, limit=min(user_limit or 20, 20), schedule_cache=cache)
 
     async def _queue(self, user_id: int, key: str, text: str) -> None:
         if not await self.db.notification_sent(user_id, key):
             await self.db.enqueue_notification(user_id, key, text)
 
-    async def _lesson_reminder(self, u, info: dict, now) -> None:
+    @staticmethod
+    def _lesson_message(lesson: EffectiveLesson, now: datetime, minutes: int) -> str | None:
+        if lesson.cancelled or not lesson.start_time:
+            return None
+        start = datetime.combine(now.date(), lesson.start_time, tzinfo=now.tzinfo)
+        delta = (start - now).total_seconds() / 60
+        if not 0 <= delta <= minutes:
+            return None
+        return (
+            f"🔔 <b>Скоро {lesson.lesson_number}-й урок</b>\n\n{lesson_line(lesson)}"
+            f"\n\nДо начала примерно {max(0, round(delta))} мин."
+        )
+
+    async def _lesson_reminder(self, u, info: dict, now: datetime) -> None:
         minutes = int(u["reminder_minutes"])
         for lesson in info["lessons"]:
-            if lesson.cancelled or not lesson.start_time:
-                continue
-            start = now.replace(hour=lesson.start_time.hour, minute=lesson.start_time.minute, second=0, microsecond=0)
-            delta = (start - now).total_seconds() / 60
-            if 0 <= delta <= minutes:
+            if text := self._lesson_message(lesson, now, minutes):
                 key = f"lesson:{now.date().isoformat()}:{lesson.lesson_number}:{minutes}"
-                text = f"🔔 <b>Скоро {lesson.lesson_number}-й урок</b>\n\n{lesson_line(lesson)}\n\nДо начала примерно {max(0, int(round(delta)))} мин."
                 await self._queue(int(u["user_id"]), key, text)
 
     async def _morning(self, u, info: dict, now) -> None:
@@ -132,7 +145,7 @@ class NotificationService:
         text = fit_lines(["⚡ <b>Изменение в расписании на сегодня</b>", "", *[lesson_line(x) for x in changed]])
         await self._queue(int(u["user_id"]), key, text)
 
-    async def dispatch_outbox(self, bot: Bot, limit: int = 1) -> None:
+    async def dispatch_outbox(self, bot: Bot, limit: int = 1, *, schedule_cache: dict | None = None) -> None:
         """Send queued notices; retry temporary delivery failures from D1."""
         now = now_local(self.settings.timezone)
         today = now.date()
@@ -140,6 +153,7 @@ class NotificationService:
         school_days = {}
         day_off_notices = {}
         publication = None
+        schedules = {} if schedule_cache is None else schedule_cache
         for item in await self.db.pending_notifications(limit):
             user_id = int(item["user_id"])
             key = item["notification_key"]
@@ -178,9 +192,34 @@ class NotificationService:
                 else:
                     if class_name not in school_days:
                         school_days[class_name] = (await self.calendar.school_day_info(today, class_name))[0]
-                    if not school_days[class_name]:
+                    if not school_days[class_name] or not user[ACADEMIC_SETTINGS[kind]]:
                         await self.db.discard_notification(user_id, key)
                         continue
+                    if kind == "morning" and not 6 <= now.hour <= 8:
+                        await self.db.discard_notification(user_id, key)
+                        continue
+                    if kind == "lesson":
+                        try:
+                            number, minutes = map(int, rest.split(":")[1:])
+                        except ValueError:
+                            await self.db.discard_notification(user_id, key)
+                            continue
+                        if minutes != int(user["reminder_minutes"]):
+                            await self.db.discard_notification(user_id, key)
+                            continue
+                        cache_key = (class_name, user["profile"])
+                        if cache_key not in schedules:
+                            schedules[cache_key] = await self.schedules.day_schedule(*cache_key, today)
+                        info = schedules[cache_key]
+                        lesson = next((item for item in info["lessons"] if item.lesson_number == number), None)
+                        message = (
+                            self._lesson_message(lesson, now, minutes)
+                            if lesson and info["state"] == "ready" and info.get("bells_known", True)
+                            else None
+                        )
+                        if not message:
+                            await self.db.discard_notification(user_id, key)
+                            continue
             # A durable lease keeps overlapping Cron invocations from sending
             # the same queued message concurrently. A crashed sender can retry.
             if not await self.db.claim_notification(user_id, key):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import date, datetime, time
+from collections import defaultdict
+from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 
 from ..config import Settings
@@ -38,77 +39,116 @@ class ScheduleService:
     async def status(self) -> PublicationState:
         return await self.db.publication_state()
 
-    async def day_schedule(self, class_name: str, profile: str | None, day: date) -> dict[str, Any]:
+    async def _hidden_schedule(self) -> dict[str, Any] | None:
         publication = await self.db.publication_state()
         if publication == PublicationState.WAITING:
             return {"state": "waiting", "message": await self.db.waiting_message(), "lessons": []}
         if publication == PublicationState.PAUSED:
             return {"state": "paused", "message": "Расписание временно скрыто администратором.", "lessons": []}
+        return None
 
-        is_school, schedule_weekday, note = await self.calendar.school_day_info(day, class_name)
-        if not is_school:
-            return {"state": "day_off", "message": note or "Сегодня занятий нет.", "lessons": []}
+    async def day_schedule(self, class_name: str, profile: str | None, day: date) -> dict[str, Any]:
+        hidden = await self._hidden_schedule()
+        if hidden is not None:
+            return hidden
+        calendar = await self.calendar.school_day_info(day, class_name)
+        return (await self._effective_days(class_name, profile, [day], [calendar]))[0]
 
-        bell_times = self.bell_times_for_class(class_name)
-        async with self.db.connect() as db:
-            # Однодневные источники имеют приоритет над недельными. Внутри типа выбирается source priority.
-            cur = await db.execute(
-                """SELECT dl.*,ds.priority FROM dated_lessons dl JOIN data_sources ds ON ds.id=dl.source_id
-                   WHERE ds.enabled=1 AND dl.lesson_date=? AND dl.class_name=? AND dl.profile IS NOT DISTINCT FROM ?
-                     AND (ds.valid_from IS NULL OR ds.valid_from<=?) AND (ds.valid_until IS NULL OR ds.valid_until>=?)
-                   ORDER BY ds.priority DESC, ds.id DESC""",
-                (day.isoformat(), class_name, profile, day.isoformat(), day.isoformat()),
-            )
-            dated = await cur.fetchall()
-            if not dated:
-                cur = await db.execute(
-                    """SELECT dl.*,ds.priority FROM dated_lessons dl JOIN data_sources ds ON ds.id=dl.source_id
-                       WHERE ds.enabled=1 AND dl.lesson_date=? AND dl.class_name=?
-                         AND (ds.valid_from IS NULL OR ds.valid_from<=?) AND (ds.valid_until IS NULL OR ds.valid_until>=?)
+    async def week_schedule(self, class_name: str, profile: str | None, monday: date) -> list[dict[str, Any]]:
+        hidden = await self._hidden_schedule()
+        if hidden is not None:
+            return [dict(hidden, lessons=[]) for _ in range(7)]
+        days = [monday + timedelta(days=i) for i in range(7)]
+        calendar = await self.calendar.school_days_info(days, class_name)
+        return await self._effective_days(class_name, profile, days, calendar)
+
+    @staticmethod
+    def _for_profile(candidates: list[Any], profile: str | None) -> list[Any]:
+        exact = [row for row in candidates if row["profile"] == profile]
+        if exact:
+            return exact
+        return candidates if len({row["profile"] for row in candidates}) == 1 else []
+
+    async def _effective_days(
+        self,
+        class_name: str,
+        profile: str | None,
+        days: list[date],
+        calendar: list[tuple[bool, int | None, str | None]],
+    ) -> list[dict[str, Any]]:
+        school_dates = [day.isoformat() for day, (is_school, _, _) in zip(days, calendar, strict=True) if is_school]
+        dated, weekly, replacements = defaultdict(list), defaultdict(list), defaultdict(list)
+        if school_dates:
+            start, end = min(school_dates), max(school_dates)
+            async with self.db.connect() as conn:
+                # Read candidates once per source kind; preserve priority within each day.
+                cursor = await conn.execute(
+                    """SELECT dl.* FROM dated_lessons dl JOIN data_sources ds ON ds.id=dl.source_id
+                       WHERE ds.enabled=1 AND dl.lesson_date BETWEEN ? AND ? AND dl.class_name=?
+                         AND (ds.valid_from IS NULL OR ds.valid_from<=dl.lesson_date)
+                         AND (ds.valid_until IS NULL OR ds.valid_until>=dl.lesson_date)
                        ORDER BY ds.priority DESC, ds.id DESC""",
-                    (day.isoformat(), class_name, day.isoformat(), day.isoformat()),
+                    (start, end, class_name),
                 )
-                candidates = await cur.fetchall()
-                if len({r["profile"] for r in candidates}) == 1:
-                    dated = candidates
-            selected: dict[int, Any] = {}
-            for r in dated:
-                selected.setdefault(int(r["lesson_number"]), r)
-
-            if not selected and schedule_weekday is not None:
-                cur = await db.execute(
-                    """SELECT wl.*,ds.priority FROM weekly_lessons wl JOIN data_sources ds ON ds.id=wl.source_id
-                       WHERE ds.enabled=1 AND wl.weekday=? AND wl.class_name=? AND wl.profile IS NOT DISTINCT FROM ?
-                         AND (ds.valid_from IS NULL OR ds.valid_from<=?) AND (ds.valid_until IS NULL OR ds.valid_until>=?)
-                       ORDER BY ds.priority DESC, ds.id DESC""",
-                    (schedule_weekday, class_name, profile, day.isoformat(), day.isoformat()),
+                for row in await cursor.fetchall():
+                    dated[row["lesson_date"]].append(row)
+                use_weekly = any(
+                    is_school and weekday is not None and not self._for_profile(dated[day.isoformat()], profile)
+                    for day, (is_school, weekday, _) in zip(days, calendar, strict=True)
                 )
-                weekly = await cur.fetchall()
-                if not weekly:
-                    cur = await db.execute(
-                        """SELECT wl.*,ds.priority FROM weekly_lessons wl JOIN data_sources ds ON ds.id=wl.source_id
-                           WHERE ds.enabled=1 AND wl.weekday=? AND wl.class_name=?
+                if use_weekly:
+                    cursor = await conn.execute(
+                        """SELECT wl.*,ds.valid_from,ds.valid_until
+                           FROM weekly_lessons wl JOIN data_sources ds ON ds.id=wl.source_id
+                           WHERE ds.enabled=1 AND wl.class_name=?
                              AND (ds.valid_from IS NULL OR ds.valid_from<=?)
                              AND (ds.valid_until IS NULL OR ds.valid_until>=?)
                            ORDER BY ds.priority DESC, ds.id DESC""",
-                        (schedule_weekday, class_name, day.isoformat(), day.isoformat()),
+                        (class_name, end, start),
                     )
-                    candidates = await cur.fetchall()
-                    if len({r["profile"] for r in candidates}) == 1:
-                        weekly = candidates
-                for r in weekly:
-                    selected.setdefault(int(r["lesson_number"]), r)
+                    for row in await cursor.fetchall():
+                        weekly[row["weekday"]].append(row)
+                cursor = await conn.execute(
+                    """SELECT r.* FROM replacements r JOIN data_sources ds ON ds.id=r.source_id
+                       WHERE ds.enabled=1 AND r.lesson_date BETWEEN ? AND ? AND r.class_name=?
+                       ORDER BY ds.priority DESC, ds.id DESC""",
+                    (start, end, class_name),
+                )
+                for row in await cursor.fetchall():
+                    replacements[row["lesson_date"]].append(row)
 
-            cur = await db.execute(
-                """SELECT r.*,ds.priority FROM replacements r JOIN data_sources ds ON ds.id=r.source_id
-                   WHERE ds.enabled=1 AND r.lesson_date=? AND r.class_name=?
-                   ORDER BY ds.priority DESC,ds.id DESC""",
-                (day.isoformat(), class_name),
-            )
+        bell_times = self.bell_times_for_class(class_name) if school_dates else None
+        result = []
+        for day, (is_school, weekday, note) in zip(days, calendar, strict=True):
+            if not is_school:
+                result.append({"state": "day_off", "message": note or "Сегодня занятий нет.", "lessons": []})
+                continue
+            key = day.isoformat()
+            candidates = self._for_profile(dated[key], profile)
+            if not candidates and weekday is not None:
+                valid = [
+                    row
+                    for row in weekly[weekday]
+                    if (row["valid_from"] is None or row["valid_from"] <= key)
+                    and (row["valid_until"] is None or row["valid_until"] >= key)
+                ]
+                candidates = self._for_profile(valid, profile)
+            selected: dict[int, Any] = {}
             repl: dict[int, Any] = {}
-            for r in await cur.fetchall():
-                repl.setdefault(int(r["lesson_number"]), r)
+            for row in candidates:
+                selected.setdefault(int(row["lesson_number"]), row)
+            for row in replacements[key]:
+                repl.setdefault(int(row["lesson_number"]), row)
+            result.append(self._render_effective_day(selected, repl, bell_times, note))
+        return result
 
+    @staticmethod
+    def _render_effective_day(
+        selected: dict[int, Any],
+        repl: dict[int, Any],
+        bell_times: dict[int, tuple[time, time]] | None,
+        note: str | None,
+    ) -> dict[str, Any]:
         if not selected and not repl:
             return {
                 "state": "no_class_data",

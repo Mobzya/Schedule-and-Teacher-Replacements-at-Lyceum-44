@@ -176,6 +176,7 @@ async def test_first_grade_break_is_not_applied_to_eleventh_grade(tmp_path, monk
     await db.set_publication_state(PublicationState.READY)
     for uid, class_name in ((42, "1а"), (84, "11а")):
         await db.upsert_user(uid, "2026-2027", class_name)
+        await db.update_user_setting(uid, "morning_summary", 1)
         await db.enqueue_notification(uid, "morning:2027-02-24", "Утреннее расписание")
     now = datetime(2027, 2, 24, 7, tzinfo=ZoneInfo("Europe/Moscow"))
     monkeypatch.setattr("app.services.notifications.now_local", lambda _: now)
@@ -201,3 +202,61 @@ async def test_admin_can_explicitly_enable_lessons_during_vacation(tmp_path, mon
     bot = FakeBot()
     await NotificationService(db, settings(tmp_path / "override.sqlite"), FakeSchedules()).tick(bot)
     assert any("Скоро 1-й урок" in text for _, text, _ in bot.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("clock", "setting", "value", "should_send"),
+    [
+        (time(9, 55), "notifications", 1, True),
+        (time(9, 55), "notifications", 0, False),
+        (time(9, 55), "reminder_minutes", 10, False),
+        (time(10, 1), "notifications", 1, False),
+    ],
+)
+async def test_lesson_outbox_checks_current_validity(tmp_path, monkeypatch, clock, setting, value, should_send):
+    db = Database(tmp_path / "lesson-queue.sqlite")
+    await db.init()
+    await db.upsert_user(42, "2026-2027", "10а", None, 15)
+    await db.set_publication_state(PublicationState.READY)
+    await db.update_user_setting(42, setting, value)
+    day = date(2026, 9, 2)
+    monkeypatch.setattr(
+        "app.services.notifications.now_local",
+        lambda _: datetime.combine(day, clock, tzinfo=ZoneInfo("Europe/Moscow")),
+    )
+    await db.enqueue_notification(42, f"lesson:{day}:1:15", "Устаревший текст из очереди")
+    bot = FakeBot()
+    await NotificationService(db, settings(tmp_path), FakeSchedules()).dispatch_outbox(bot, 20)
+    if should_send:
+        assert len(bot.messages) == 1
+        assert "Алгебра" in bot.messages[0][1] and "примерно 5 мин" in bot.messages[0][1]
+        assert "Устаревший" not in bot.messages[0][1]
+    else:
+        assert not bot.messages
+    assert not await db.pending_notifications(20)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "hour", "enabled", "should_send"),
+    [("morning", 7, 0, False), ("morning", 9, 1, False), ("change", 10, 0, False), ("change", 10, 1, True)],
+)
+async def test_outbox_respects_current_preferences(tmp_path, monkeypatch, kind, hour, enabled, should_send):
+    db = Database(tmp_path / "prefs-queue.sqlite")
+    await db.init()
+    await db.upsert_user(42, "2026-2027", "10а", None, 15)
+    await db.set_publication_state(PublicationState.READY)
+    await db.update_user_setting(
+        42, {"morning": "morning_summary", "change": "replacement_notifications"}[kind], enabled
+    )
+    day = date(2026, 9, 2)
+    monkeypatch.setattr(
+        "app.services.notifications.now_local",
+        lambda _: datetime.combine(day, time(hour), tzinfo=ZoneInfo("Europe/Moscow")),
+    )
+    await db.enqueue_notification(42, f"{kind}:{day}", "Сообщение для класса")
+    bot = FakeBot()
+    await NotificationService(db, settings(tmp_path), FakeSchedules()).dispatch_outbox(bot, 20)
+    assert bool(bot.messages) == should_send
+    assert not await db.pending_notifications(20)

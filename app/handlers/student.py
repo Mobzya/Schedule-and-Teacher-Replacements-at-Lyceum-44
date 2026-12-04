@@ -188,9 +188,7 @@ async def week(callback: CallbackQuery, db: Database, settings: Settings, schedu
     offset = max(-8, min(8, int(callback.data.split(":", 1)[1])))
     today = now_local(settings.timezone).date()
     monday = today - timedelta(days=today.weekday()) + timedelta(weeks=offset)
-    days = [
-        await schedules.day_schedule(user["class_name"], user["profile"], monday + timedelta(days=i)) for i in range(7)
-    ]
+    days = await schedules.week_schedule(user["class_name"], user["profile"], monday)
     await callback.message.edit_text(
         render_week(monday, _class_display(user), days),
         parse_mode="HTML",

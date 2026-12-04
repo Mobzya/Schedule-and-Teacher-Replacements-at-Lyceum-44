@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import date
+from typing import Any
 
 import holidays
 
@@ -70,7 +71,15 @@ class CalendarService:
         self.ru_holidays = _RU_HOLIDAYS
 
     async def school_day_info(self, day: date, class_name: str | None = None) -> tuple[bool, int | None, str | None]:
-        override = await self.db.calendar_override(day)
+        return self._school_day_info(day, class_name, await self.db.calendar_override(day))
+
+    async def school_days_info(self, days: list[date], class_name: str | None = None):
+        if not days:
+            return []
+        overrides = await self.db.calendar_overrides(min(days), max(days))
+        return [self._school_day_info(day, class_name, overrides.get(day.isoformat())) for day in days]
+
+    def _school_day_info(self, day: date, class_name: str | None, override: Any) -> tuple[bool, int | None, str | None]:
         if override:
             return bool(override["is_school_day"]), override["schedule_weekday"], override["note"]
         for start, end, note in _BREAKS:

@@ -69,3 +69,16 @@ def test_week_keeps_complete_html_and_all_seven_dates():
     ]
     assert len(dates) == 7
     assert dates[-1] == "day:2026-10-25"
+
+
+def test_day_layout_separates_lesson_details_and_escapes_text():
+    from datetime import date, time
+
+    from app.domain import EffectiveLesson
+    from app.ui import render_day
+
+    lesson = EffectiveLesson(1, "Физика <практика>", "301 & 302", "Иванов <И.>", time(8, 15), time(9), True, False)
+    info = {"state": "ready", "message": "Рабочая суббота", "lessons": [lesson]}
+    text = render_day(date(2026, 9, 12), "10а", info)
+    assert "<i>Рабочая суббота</i>" in text
+    assert "⚡ <b>1. Физика &lt;практика&gt;</b>\n08:15–09:00 · каб. 301 &amp; 302 · Иванов &lt;И.&gt;" in text

@@ -188,9 +188,9 @@ def render_week(monday: date, class_display: str, days: list[dict]) -> str:
             subjects = " · ".join(short(lesson.subject, 24) for lesson in lessons if not lesson.cancelled)
             lines.append(esc(short(subjects, 190)) or "Все уроки отменены")
             if changed:
-                lines.append(f"⚡ Изменений: {changed}")
+                lines.append(f"⚡ <b>Изменения:</b> {changed}")
         else:
-            lines.append(esc(short(info["message"], 130)))
+            lines.append(f"<i>{esc(short(info['message'], 130))}</i>")
     lines.extend(["", "Нажмите на день ниже — откроются уроки, кабинеты и время."])
     return fit_lines(lines)
 
@@ -221,7 +221,28 @@ def render_day(day: date, class_display: str, info: dict) -> str:
         return render_waiting(info["message"])
     if info["state"] in {"day_off", "paused", "no_class_data"}:
         return f"{title}\n\nℹ️ {esc(info['message'])}"
-    lines = [title, ""] + [lesson_line(x) for x in info["lessons"]]
+    lines = [title]
+    if info.get("message"):
+        lines.append(f"<i>{esc(short(info['message'], 130))}</i>")
+    for lesson in info["lessons"]:
+        lines.append("")
+        if lesson.cancelled:
+            lines.append(lesson_line(lesson))
+            continue
+        marker = "⚡ " if lesson.changed else ""
+        lines.append(f"{marker}<b>{lesson.lesson_number}. {esc(short(lesson.subject))}</b>")
+        details = []
+        if lesson.start_time:
+            time_text = f"{lesson.start_time:%H:%M}"
+            if lesson.end_time:
+                time_text += f"–{lesson.end_time:%H:%M}"
+            details.append(time_text)
+        if lesson.room:
+            details.append(f"каб. {esc(short(lesson.room, 30))}")
+        if lesson.changed and lesson.teacher:
+            details.append(esc(short(lesson.teacher, 70)))
+        if details:
+            lines.append(" · ".join(details))
     if not info.get("bells_known", True):
         lines += [
             "",

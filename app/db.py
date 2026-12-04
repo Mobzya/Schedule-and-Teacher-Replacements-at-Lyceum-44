@@ -704,6 +704,17 @@ class Database:
             cur = await db.execute("SELECT * FROM school_calendar WHERE day=?", (day.isoformat(),))
             return await cur.fetchone()
 
+    async def calendar_overrides(self, start: date, end: date):
+        async with self.connect() as db:
+            cursor = await db.execute(
+                "SELECT * FROM school_calendar WHERE day BETWEEN ? AND ?",
+                (
+                    start.isoformat(),
+                    end.isoformat(),
+                ),
+            )
+            return {row["day"]: row for row in await cursor.fetchall()}
+
     async def set_calendar_day(
         self, day: date, is_school_day: bool, schedule_weekday: int | None, note: str | None, actor_id: int | None
     ):
